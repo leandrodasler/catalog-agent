@@ -68,18 +68,27 @@ def wait_until_enabled(locator, timeout_ms=15000, poll_ms=200) -> bool:
         time.sleep(poll_ms / 1000.0)
     return False
 
-
 def wait_sku_table_loaded(page, dialog_locator, timeout_ms=25000, stable_ms=600, poll_ms=200):
     dialog_locator.wait_for(state="visible", timeout=timeout_ms)
 
     print("Aguardando carregamento da lista de SKUs (tbody)...")
     tbody = dialog_locator.locator("tbody.p-datatable-tbody")
-    tbody.wait_for(state="attached", timeout=timeout_ms)
+
+    # ✅ Proteção 1: às vezes o tbody nunca aparece (popup bugado)
+    try:
+        tbody.wait_for(state="attached", timeout=timeout_ms)
+    except PWTimeoutError:
+        print("⚠️ Timeout esperando tbody da lista de SKUs. Considerando lista vazia.")
+        rows = dialog_locator.locator("tbody.p-datatable-tbody tr")
+        row_count = 0
+        print(f"Lista de SKUs carregada (estável). Linhas: {row_count}")
+        return rows, row_count
 
     rows = dialog_locator.locator("tbody.p-datatable-tbody tr")
 
+    # opcional: tenta esperar a primeira linha ficar visível, mas não bloqueia se não houver
     try:
-        rows.first.wait_for(state="visible", timeout=timeout_ms)
+        rows.first.wait_for(state="visible", timeout=3000)
     except PWTimeoutError:
         pass
 
@@ -87,9 +96,11 @@ def wait_sku_table_loaded(page, dialog_locator, timeout_ms=25000, stable_ms=600,
     last_count = -1
     stable_for = 0
 
+    # ✅ Proteção 2: considera estável também quando c == 0
     while elapsed < timeout_ms:
         c = rows.count()
-        if c == last_count and c > 0:
+
+        if c == last_count:
             stable_for += poll_ms
             if stable_for >= stable_ms:
                 break
@@ -103,7 +114,6 @@ def wait_sku_table_loaded(page, dialog_locator, timeout_ms=25000, stable_ms=600,
     row_count = rows.count()
     print(f"Lista de SKUs carregada (estável). Linhas: {row_count}")
     return rows, row_count
-
 
 def ensure_logged_in(page):
     page.goto(BASE_URL, wait_until="domcontentloaded")
@@ -294,18 +304,68 @@ def wait_user_continue(page, timeout_minutes=30, poll_ms=250) -> bool:
     print("⚠️ Timeout esperando você continuar.")
     return False
 
-def handle_publicacao_loop(page, sku_dialog, hooks, ctx, timeout_minutos_usuario=30):
+def handle_publicacao_loop(page, sku_dialog, hooks: MyHooks, ctx: PublicationContext, timeout_minutos_usuario=30):
     """
-    Processa exatamente ctx.selected_count publicações.
-    Suporta 2 comportamentos do sistema após "Publicar":
-      (A) fecha o popup e abre outro (novo dialog)
-      (B) NÃO fecha; reaproveita o mesmo dialog e só troca o conteúdo (title/description)
+    Processa 1..N popups "Publicação".
+    Para cada popup:
+      - toca beep (diagnóstico)
+      - chama hook que atualiza description via ChatGPT
+      - clica em Publicar (auto-continue / qwerty)
+    Ao final:
+      - fecha o popup da lista de SKUs
     """
 
     import time
 
-    # -------- helpers --------
-    def _pub_dialogs_visible_all():
+    # =========================
+    # Helpers de UI/overlays
+    # =========================
+    def _try_click(locator, timeout=1500):
+        try:
+            if locator.count() > 0:
+                locator.first.click(timeout=timeout)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _dismiss_toast():
+        # No sistema, basta clicar no container para limpar o toast
+        try:
+            tc = page.locator("#toast-container").first
+            if tc.count() > 0 and tc.is_visible():
+                tc.click(timeout=1200)
+                page.wait_for_timeout(120)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _dismiss_any_dialog_mask():
+        """
+        Às vezes fica um overlay/mask do p-dynamicdialog interceptando clicks
+        (p-dialog-mask / p-overlay-mask). Tentamos clicar nele para fechar.
+        """
+        selectors = [
+            "div.p-dialog-mask.p-overlay-mask",
+            "div.p-overlay-mask",
+            "div.p-dialog-mask",
+        ]
+        for sel in selectors:
+            try:
+                m = page.locator(sel).first
+                if m.count() > 0 and m.is_visible():
+                    m.click(timeout=1200)
+                    page.wait_for_timeout(120)
+                    return True
+            except Exception:
+                continue
+        return False
+
+    # =========================
+    # Helpers para localizar popup "Publicação"
+    # =========================
+    def _pub_dialog_visible_first():
         sel = (
             'div[role="dialog"][aria-modal="true"]'
             ':has(input[name="title"])'
@@ -313,18 +373,10 @@ def handle_publicacao_loop(page, sku_dialog, hooks, ctx, timeout_minutos_usuario
             ':has(button:has-text("Publicar"))'
             ':visible'
         )
-        return page.locator(sel)
-
-    def _pub_dialog_visible_first():
-        ds = _pub_dialogs_visible_all()
-        d = ds.first
-        return d if ds.count() > 0 else None
-
-    def _dlg_id(dlg):
-        try:
-            return dlg.get_attribute("id") or ""
-        except Exception:
-            return ""
+        ds = page.locator(sel)
+        if ds.count() == 0:
+            return None
+        return ds.first
 
     def _get_title_desc(dlg):
         try:
@@ -343,16 +395,169 @@ def handle_publicacao_loop(page, sku_dialog, hooks, ctx, timeout_minutos_usuario
         dlg.locator('textarea[name="description"]').first.wait_for(state="visible", timeout=timeout_ms)
         dlg.locator('button:has-text("Publicar")').first.wait_for(state="visible", timeout=timeout_ms)
 
-        # aguarda title/desc existirem de verdade (evita copiar antes de hidratar)
+        # garante hidratação do conteúdo antes do hook
         end = time.time() + (timeout_ms / 1000.0)
         while time.time() < end:
             t, d = _get_title_desc(dlg)
             if t or d:
                 return
-            page.wait_for_timeout(150)
+            page.wait_for_timeout(120)
 
-    def _close_sku_list_dialog():
-        # tenta fechar o sku_dialog recebido
+    def _wait_next_or_updated_pub(prev_title: str, prev_desc: str, timeout_ms=45000):
+        """
+        Aguarda:
+          - um NOVO popup "Publicação" (ou o mesmo popup atualizar conteúdo) após publicar
+          - OU voltar para lista de SKUs (quando não há mais publicações)
+        Retorna: ("PUB", dlg) ou ("SKU_LIST", None) ou ("TIMEOUT", None)
+        """
+        js = r"""
+        ({ prevTitle, prevDesc }) => {
+          const isVisible = (el) => !!(el && el.offsetParent !== null);
+
+          const skuListVisible = !!document.querySelector('div[role="dialog"][aria-modal="true"] tbody.p-datatable-tbody');
+
+          const dialogs = Array.from(document.querySelectorAll('div[role="dialog"][aria-modal="true"]'))
+            .filter(isVisible)
+            .filter(el => el.querySelector('input[name="title"]') && el.querySelector('textarea[name="description"]') &&
+              Array.from(el.querySelectorAll('button')).some(b => (b.textContent || '').includes('Publicar')));
+
+          if (!dialogs.length) {
+            return skuListVisible ? { state: 'SKU_LIST' } : { state: 'WAIT' };
+          }
+
+          // pega o primeiro dialog de publicação visível
+          const d = dialogs[0];
+          const tEl = d.querySelector('input[name="title"]');
+          const dEl = d.querySelector('textarea[name="description"]');
+          const t = (tEl && tEl.value ? tEl.value : '').trim();
+          const desc = (dEl && dEl.value ? dEl.value : '').trim();
+
+          const changed = ((t && t !== (prevTitle || '').trim()) || (desc && desc !== (prevDesc || '').trim()));
+          if (changed) return { state: 'PUB' };
+
+          // ainda é o mesmo conteúdo -> pode estar carregando ou overlay
+          return { state: 'WAIT' };
+        }
+        """
+        end = time.time() + (timeout_ms / 1000.0)
+        while time.time() < end:
+            try:
+                res = page.evaluate(js, {"prevTitle": prev_title, "prevDesc": prev_desc})
+            except Exception:
+                res = None
+
+            if res and res.get("state") == "SKU_LIST":
+                return ("SKU_LIST", None)
+
+            dlg = _pub_dialog_visible_first()
+            if res and res.get("state") == "PUB" and dlg is not None:
+                return ("PUB", dlg)
+
+            # tenta limpar overlays/toasts que costumam bloquear o próximo click
+            _dismiss_toast()
+            _dismiss_any_dialog_mask()
+
+            page.wait_for_timeout(200)
+
+        return ("TIMEOUT", None)
+
+    # =========================
+    # Quantos SKUs publicar nesta rodada
+    # =========================
+    total_to_process = int(getattr(ctx, "selected_count", 0) or 0)
+    if total_to_process <= 0:
+        # fallback: processa ao menos 1 se o sistema abrir popup
+        total_to_process = 1
+
+    # espera o 1º popup aparecer
+    d = None
+    end_first = time.time() + 25
+    while time.time() < end_first:
+        d = _pub_dialog_visible_first()
+        if d is not None:
+            break
+        page.wait_for_timeout(200)
+
+    if d is None:
+        return
+
+    processed = 0
+
+    while processed < total_to_process:
+        _wait_pub_ready(d, timeout_ms=25000)
+
+        # 🔔 beep SEMPRE que um popup de publicação estiver pronto
+        try:
+            print("\a", end="", flush=True)
+        except Exception:
+            pass
+
+        # chama hook (ChatGPT + aplica description)
+        try:
+            hooks.on_publicacao_opened(page, d, ctx)
+            print("📋 Copiei title+description para a área de transferência (on_publicacao_opened).")
+        except Exception as e:
+            print(f"⚠️ Falha ao copiar para clipboard: {e}")
+
+        # qwerty: pausa manual DESABILITADA
+        # print("🟡 Edite a descrição e clique em 'Continuar automação'...")
+        # ok = wait_user_continue(page, timeout_minutes=timeout_minutos_usuario)
+        # if not ok:
+        #     print("⚠️ Timeout aguardando usuário.")
+        #     page.wait_for_timeout(30 * 60 * 1000)
+        #     return
+
+        print("▶️ Auto-continue habilitado (qwerty). Publicando automaticamente...")
+
+        prev_title, prev_desc = _get_title_desc(d)
+
+        # Publicar (com micro tentativas e limpeza de overlay)
+        pub_btn = d.locator('button:has-text("Publicar")').first
+        clicked = False
+        last_err = None
+        for _ in range(3):
+            try:
+                pub_btn.click(timeout=8000)
+                clicked = True
+                break
+            except Exception as e:
+                last_err = e
+                _dismiss_toast()
+                _dismiss_any_dialog_mask()
+                page.wait_for_timeout(200)
+
+        if not clicked:
+            raise RuntimeError(f"Não consegui clicar em 'Publicar': {last_err}")
+
+        print("✅ Cliquei em 'Publicar'.")
+
+        processed += 1
+        try:
+            hooks.on_publicacao_after_publish(page, ctx)
+        except Exception:
+            pass
+        print(f"➡️ Publicação concluída para {processed} SKU(s).")
+
+        if processed >= total_to_process:
+            break
+
+        # depois de publicar, quase sempre aparece toast/overlay — tenta limpar
+        _dismiss_toast()
+        _dismiss_any_dialog_mask()
+
+        # espera próximo popup (ou atualização de conteúdo)
+        st, nd = _wait_next_or_updated_pub(prev_title, prev_desc, timeout_ms=60000)
+        if st != "PUB" or nd is None:
+            # se voltou para lista antes da hora, não fecha a lista aqui (diagnóstico)
+            break
+
+        d = nd
+        page.wait_for_timeout(150)
+
+    # =========================
+    # Fechar lista de SKUs
+    # =========================
+    def close_sku_list_dialog():
         try:
             btn = sku_dialog.locator('button[aria-label="Fechar"]').first
             if btn.count() > 0:
@@ -367,7 +572,6 @@ def handle_publicacao_loop(page, sku_dialog, hooks, ctx, timeout_minutos_usuario
         except Exception:
             pass
 
-        # fallback: acha qualquer dialog com tbody da lista de SKUs
         try:
             dlg = page.locator('div[role="dialog"][aria-modal="true"]:has(tbody.p-datatable-tbody)').first
             if dlg.count() == 0:
@@ -384,228 +588,8 @@ def handle_publicacao_loop(page, sku_dialog, hooks, ctx, timeout_minutos_usuario
         except Exception:
             return False
 
-    def _wait_next_or_updated_after_publish(prev_dialog_id: str, prev_title: str, prev_desc: str, timeout_ms=45000):
-        """
-        Retorna:
-          - ('NEW', dlg) se apareceu outro dialog (id diferente)
-          - ('UPDATED', dlg) se o MESMO dialog manteve-se visível mas title/desc mudou
-          - ('END', None) se nenhum popup de publicação ficou disponível no tempo
-        """
-        js = r"""
-        ({ prevId, prevTitle, prevDesc }) => {
-          const isVisible = (el) => !!(el && el.offsetParent !== null);
-
-          const dialogs = Array.from(document.querySelectorAll('div[role="dialog"][aria-modal="true"]'))
-            .filter(isVisible)
-            .filter(el => el.querySelector('input[name="title"]') && el.querySelector('textarea[name="description"]') && Array.from(el.querySelectorAll('button')).some(b => (b.textContent || '').includes('Publicar')));
-
-          if (!dialogs.length) return { state: 'END', id: null };
-
-          // se existir algum dialog com id diferente do anterior, preferir ele
-          const other = dialogs.find(el => (el.id || '') && (el.id || '') !== (prevId || ''));
-          if (other) return { state: 'NEW', id: other.id || null };
-
-          // caso só exista o mesmo dialog, verificar se o conteúdo mudou de fato
-          const same = dialogs.find(el => (el.id || '') === (prevId || '')) || dialogs[0];
-          const tEl = same.querySelector('input[name="title"]');
-          const dEl = same.querySelector('textarea[name="description"]');
-          const t = (tEl && tEl.value ? tEl.value : '').trim();
-          const d = (dEl && dEl.value ? dEl.value : '').trim();
-
-          // mudou (e não está vazio)
-          const changed = ((t && t !== (prevTitle || '').trim()) || (d && d !== (prevDesc || '').trim()));
-          if (changed) return { state: 'UPDATED', id: same.id || null };
-
-          return { state: 'WAIT', id: same.id || null };
-        }
-        """
-
-        end = time.time() + (timeout_ms / 1000.0)
-        while time.time() < end:
-            try:
-                res = page.evaluate(js, {"prevId": prev_dialog_id, "prevTitle": prev_title, "prevDesc": prev_desc})
-            except Exception:
-                res = None
-
-            if res and res.get("state") in ("NEW", "UPDATED", "END"):
-                st = res["state"]
-                did = res.get("id") or ""
-
-                if st == "END":
-                    return ("END", None)
-
-                # localizar pelo id retornado (se vier vazio, cai no first)
-                if did:
-                    dlg = page.locator(f'#{did}').first
-                    if dlg.count() > 0:
-                        return (st, dlg)
-
-                dlg = _pub_dialog_visible_first()
-                if dlg is not None:
-                    return (st, dlg)
-
-            page.wait_for_timeout(200)
-
-        # timeout
-        dlg = _pub_dialog_visible_first()
-        if dlg is None:
-            return ("END", None)
-        return ("UPDATED", dlg)
-
-    # -------- início --------
-    total_to_process = int(getattr(ctx, "selected_count", 0) or 0)
-    if total_to_process <= 0:
-        return
-
-    # espera o 1º popup de publicação
-    d = None
-    end_first = time.time() + 25
-    while time.time() < end_first:
-        d = _pub_dialog_visible_first()
-        if d is not None:
-            break
-        page.wait_for_timeout(250)
-
-    if d is None:
-        return
-
-    processed = 0
-
-    while processed < total_to_process:
-        _wait_pub_ready(d, timeout_ms=25000)
-
-        # ✅ copiar quando o popup estiver realmente pronto
-        try:
-            hooks.on_publicacao_opened(page, d, ctx)
-            print("📋 Copiei title+description para a área de transferência (on_publicacao_opened).")
-        except Exception as e:
-            print(f"⚠️ Falha ao copiar para clipboard: {e}")
-
-        # reset flag
-        try:
-            page.evaluate("() => { window.__pw_resume = false; }")
-        except Exception:
-            pass
-
-        # qwerty: pausa manual desativada temporariamente
-        # print("🟡 Edite a descrição e clique em 'Continuar automação'...")
-        # ok = wait_user_continue(page, timeout_minutes=timeout_minutos_usuario)
-        # if not ok:
-        #     print("⚠️ Timeout aguardando usuário.")
-        #     page.wait_for_timeout(30 * 60 * 1000)
-        #     return
-        print("▶️ Auto-continue habilitado (qwerty). Publicando automaticamente...")
-        
-        prev_id = _dlg_id(d)
-        prev_title, prev_desc = _get_title_desc(d)
-
-        # Publicar
-        d.locator('button:has-text("Publicar")').first.click()
-        print("✅ Cliquei em 'Publicar'.")
-
-        processed += 1
-        try:
-            hooks.on_publicacao_after_publish(page, ctx)
-        except Exception:
-            pass
-        print(f"➡️ Publicação concluída para {processed} SKU(s).")
-
-        # ✅ regra: se este foi o ÚLTIMO SKU selecionado, para e fecha a lista
-        if processed >= total_to_process:
-            break
-
-        # espera próximo popup OU o mesmo popup atualizar conteúdo
-        st, nd = _wait_next_or_updated_after_publish(prev_id, prev_title, prev_desc, timeout_ms=60000)
-        if st == "END" or nd is None:
-            break
-
-        d = nd
-        # loop continua e vai recapturar/copiar do popup atual
-
-    # fim: fecha lista de SKUs e retorna ao fluxo
-    _close_sku_list_dialog()
-
-def load_all_tiles_on_current_page(page, timeout_ms=60000, poll_ms=600, stable_rounds=4):
-    """
-    Faz scroll até carregar TODAS as linhas/azulejos da página atual (lazy load/infinite list).
-    Para quando a quantidade de cards estabiliza por alguns ciclos.
-    """
-    cards_sel = "div.col-span-2.ng-star-inserted"
-
-    end = time.time() + (timeout_ms / 1000.0)
-    last_count = -1
-    stable = 0
-
-    # garante que existe pelo menos 1 card antes de começar
-    try:
-        page.locator(cards_sel).first.wait_for(state="visible", timeout=15000)
-    except Exception:
-        return
-
-    while time.time() < end:
-        count_now = page.locator(cards_sel).count()
-
-        if count_now == last_count and count_now > 0:
-            stable += 1
-            if stable >= stable_rounds:
-                break
-        else:
-            stable = 0
-            last_count = count_now
-
-        # scroll para forçar carregar próximas linhas
-        try:
-            page.evaluate("() => window.scrollBy(0, Math.max(800, window.innerHeight));")
-        except Exception:
-            pass
-
-        page.wait_for_timeout(poll_ms)
-
-    # volta pro topo pra evitar “perder” botões/elementos
-    try:
-        page.evaluate("() => window.scrollTo(0, 0);")
-    except Exception:
-        pass
-    page.wait_for_timeout(300)   
-
-
-
-def _page_can_scroll_more(page) -> bool:
-    try:
-        return bool(
-            page.evaluate(
-                """() => {
-                    const doc = document.documentElement;
-                    const scrollTop = window.scrollY || doc.scrollTop || 0;
-                    const clientH = window.innerHeight || doc.clientHeight || 0;
-                    const scrollH = doc.scrollHeight || 0;
-                    return (scrollTop + clientH) < (scrollH - 8);
-                }"""
-            )
-        )
-    except Exception:
-        return False
-
-
-def _page_scroll_step(page, step_px=900):
-    try:
-        page.evaluate("(px) => window.scrollBy(0, px)", step_px)
-    except Exception:
-        pass
-    page.wait_for_timeout(350)
-
-
-def _find_next_unprocessed_available_announce_btn(page):
-    # pega o próximo botão "Anunciar" de card DISPONÍVEL que ainda não foi processado (data-processed != true)
-    # (o paint_button_red já marca data-processed="true" no botão)
-    btn = page.locator(
-        'div.col-span-2.ng-star-inserted:has(p-tag.p-tag-success) '
-        'button:has-text("Anunciar"):not([data-processed="true"])'
-    ).first
-
-    if btn.count() > 0:
-        return btn
-    return None
+    if not close_sku_list_dialog():
+        print("⚠️ Não consegui fechar automaticamente a lista de SKUs.")
 
 def run():
     if not BASE_URL:
@@ -635,25 +619,17 @@ def run():
         new_page = new_page_info.value
 
         new_page.bring_to_front()
-
-        # ✅ evita o "30s default" em ações/locators que ficarem sem timeout explícito
-        new_page.set_default_timeout(8000)
-        try:
-            new_page.set_default_navigation_timeout(20000)
-        except Exception:
-            pass
-
         new_page.wait_for_load_state("domcontentloaded")
         new_page.wait_for_load_state("networkidle")
-        new_page.wait_for_timeout(600)
+        new_page.wait_for_timeout(800)
 
         print("Clicando na imagem RUFATO...")
         rufato_img = new_page.locator('img[alt="RUFATO"]').first
         rufato_img.wait_for(state="visible", timeout=15000)
-        rufato_img.scroll_into_view_if_needed(timeout=8000)
-        rufato_img.click(timeout=8000)
+        rufato_img.scroll_into_view_if_needed()
+        rufato_img.click()
         new_page.wait_for_load_state("networkidle")
-        new_page.wait_for_timeout(900)
+        new_page.wait_for_timeout(1200)
 
         print(f"Preenchendo Pesquisa... com {search_term}")
         new_page.locator('input[type="search"][placeholder="Pesquisa..."]').first.fill(search_term)
@@ -662,14 +638,14 @@ def run():
         clear_icon = new_page.locator(".p-select-clear-icon").first
         try:
             clear_icon.wait_for(state="visible", timeout=2000)
-            clear_icon.click(timeout=4000)
+            clear_icon.click()
         except PWTimeoutError:
             pass
 
         print("Clicando no botão de busca...")
-        new_page.locator('button:has(i.pi.pi-search)').first.click(timeout=8000)
+        new_page.locator('button:has(i.pi.pi-search)').first.click()
         new_page.wait_for_load_state("networkidle")
-        new_page.wait_for_timeout(900)
+        new_page.wait_for_timeout(2500)
 
         if start_page > 1:
             print(f"\nIndo para a página {start_page} antes de varrer...")
@@ -679,79 +655,66 @@ def run():
 
         while True:
             print("\nVarrendo cards DISPONÍVEIS...")
-            new_page.wait_for_selector('div.grid.grid-cols-12.gap-3.p-4', timeout=15000)
+            
+            # espera o count estabilizar
+            prev = -1
+            stable_rounds = 0
+            while stable_rounds < 5:
+                cur = new_page.locator("div.col-span-2.ng-star-inserted").count()
+                if cur == prev:
+                    stable_rounds += 1
+                else:
+                    stable_rounds = 0
+                    prev = cur
+                new_page.wait_for_timeout(200)
 
-            # garante que está no topo antes de começar a varrer
-            try:
-                new_page.evaluate("() => window.scrollTo(0, 0)")
-            except Exception:
-                pass
-            new_page.wait_for_timeout(250)
+            cards = new_page.locator("div.col-span-2.ng-star-inserted")
+            total = cards.count()
+            print(f"Total de cards encontrados nesta página: {total}")
 
-            processed_this_page = 0
+            for i in range(total):
+                card = cards.nth(i)
 
-            while True:
-                btn = _find_next_unprocessed_available_announce_btn(new_page)
+                is_available = card.locator("p-tag.p-tag-success").count() > 0
+                is_unavailable = card.locator("p-tag.p-tag-danger").count() > 0
 
-                if btn is None:
-                    if _page_can_scroll_more(new_page):
-                        _page_scroll_step(new_page, 1000)
-                        continue
-                    break
-
-                card = btn.locator('xpath=ancestor::div[contains(@class,"col-span-2")][1]')
                 sku = safe_text(card.locator("span.text-lg").first)
                 title = safe_text(card.locator("div.text-center.font-bold.text-lg span").first)
 
-                paint_button_red(btn)
-
-                print(f"\n[{processed_this_page}] DISPONÍVEL -> clicando 'Anunciar' | SKU={sku} | {title}")
-
-                try:
-                    btn.wait_for(state="attached", timeout=4000)
-                except Exception:
-                    pass
-
-                clicked = False
-                last_err = None
-
-                # ✅ reduz o "travamento" no último azuleijo:
-                # retries continuam, mas com timeouts menores e sem esperar 30s em scroll/click
-                for attempt in range(3):
-                    try:
-                        try:
-                            btn.scroll_into_view_if_needed(timeout=4000)
-                        except Exception:
-                            try:
-                                new_page.evaluate("() => window.scrollBy(0, 900)")
-                            except Exception:
-                                pass
-                            new_page.wait_for_timeout(150)
-
-                        btn.wait_for(state="visible", timeout=4000)
-                        btn.click(timeout=4000)
-                        clicked = True
-                        break
-                    except Exception as e:
-                        last_err = e
-                        btn = _find_next_unprocessed_available_announce_btn(new_page)
-                        if btn is None:
-                            break
-                        new_page.wait_for_timeout(200)
-
-                if not clicked:
-                    print(f"⚠️ Não consegui clicar no botão 'Anunciar' após retries: {last_err}")
-                    try:
-                        paint_button_red(btn)
-                    except Exception:
-                        pass
-                    processed_this_page += 1
+                if is_unavailable:
+                    print(f"[{i}] PULANDO (Indisponível) SKU={sku} | {title}")
                     continue
+                if not is_available:
+                    tag_txt = safe_text(card.locator("p-tag").first)
+                    print(f"[{i}] PULANDO (status desconhecido='{tag_txt}') SKU={sku} | {title}")
+                    continue
+
+                announce_btn = card.locator('button:has-text("Anunciar")').first
+                paint_button_red(announce_btn)
+
+                print(f"\n[{i}] DISPONÍVEL -> clicando 'Anunciar' | SKU={sku} | {title}")
+                announce_btn.scroll_into_view_if_needed()
+                announce_btn.wait_for(state="visible", timeout=10000)
+                announce_btn.click()
 
                 sku_dialog = new_page.locator('div[role="dialog"][aria-modal="true"]').first
                 rows, row_count = wait_sku_table_loaded(new_page, sku_dialog, timeout_ms=25000)
 
-                new_page.wait_for_timeout(150)
+
+                # 🔒 PROTEÇÃO: popup abriu sem SKUs
+                if row_count == 0:
+                    print("⚠️ Popup de SKUs aberto, mas nenhum SKU encontrado. Fechando popup e seguindo...")
+                    try:
+                        close_btn = sku_dialog.locator('button[aria-label="Fechar"]').first
+                        close_btn.wait_for(state="visible", timeout=8000)
+                        close_btn.click()
+                        sku_dialog.wait_for(state="hidden", timeout=15000)
+                    except Exception as e:
+                        print(f"⚠️ Falha ao fechar popup de SKUs vazio: {e}")
+                    new_page.wait_for_timeout(300)
+                    continue  # volta para o próximo azulejo
+
+                new_page.wait_for_timeout(200)
 
                 selected = 0
                 for r in range(row_count):
@@ -770,137 +733,90 @@ def run():
                         continue
 
                     checkbox = row.locator("td").first.locator('input.p-checkbox-input').first
-                    checkbox.click(timeout=4000)
+                    checkbox.click()
                     selected += 1
                     print(f" - Linha {r}: CHECK marcado")
-                    new_page.wait_for_timeout(120)
+                    new_page.wait_for_timeout(150)
 
                 if selected == 0:
                     print("Nenhuma linha elegível. Fechando popup e indo para o próximo card...")
                     try:
                         close_btn = sku_dialog.locator('button[aria-label="Fechar"]').first
-                        close_btn.click(timeout=4000)
-                        sku_dialog.wait_for(state="hidden", timeout=8000)
+                        close_btn.click()
+                        sku_dialog.wait_for(state="hidden", timeout=15000)
                     except Exception:
                         pass
-                    new_page.wait_for_timeout(150)
-                    processed_this_page += 1
+                    new_page.wait_for_timeout(200)
                     continue
 
                 print(f"Selecionados {selected}. Clicando no botão 'Anunciar ({selected})'...")
-                new_page.wait_for_timeout(150)
+                new_page.wait_for_timeout(200)
 
                 anunciar_x_btn = sku_dialog.locator('thead button:has-text("Anunciar")').first
-                anunciar_x_btn.wait_for(state="visible", timeout=12000)
+                anunciar_x_btn.wait_for(state="visible", timeout=15000)
 
                 if not wait_until_enabled(anunciar_x_btn, timeout_ms=15000):
                     print("⚠️ Botão 'Anunciar (X)' ainda parece desabilitado. Tentando clicar mesmo assim (fallback).")
 
                 try:
-                    anunciar_x_btn.click(timeout=8000)
+                    anunciar_x_btn.click()
                 except Exception as e:
                     print(f"⚠️ Falha ao clicar 'Anunciar (X)': {e}. Indo para o modo depuração.")
                     new_page.wait_for_timeout(30 * 60 * 1000)
                     return
 
+                # Popup Selecionar Contas
                 accounts_dialog = new_page.locator('div[role="dialog"]:has-text("Selecionar Contas")').first
                 accounts_dialog.wait_for(state="visible", timeout=15000)
-                new_page.wait_for_timeout(150)
+                new_page.wait_for_timeout(200)
 
                 print("No popup 'Selecionar Contas': clicando 'Selecionar Todas'...")
                 selecionar_todas_btn = accounts_dialog.locator('button:has-text("Selecionar Todas")').first
-                selecionar_todas_btn.wait_for(state="visible", timeout=12000)
-                selecionar_todas_btn.click(timeout=8000)
-                new_page.wait_for_timeout(150)
+                selecionar_todas_btn.wait_for(state="visible", timeout=15000)
+                selecionar_todas_btn.click()
+                new_page.wait_for_timeout(200)
 
                 print("Clicando 'Continuar'...")
                 continuar_btn = accounts_dialog.locator('button:has-text("Continuar")').first
-                continuar_btn.wait_for(state="visible", timeout=12000)
+                continuar_btn.wait_for(state="visible", timeout=15000)
 
                 if not wait_until_enabled(continuar_btn, timeout_ms=15000):
                     print("⚠️ 'Continuar' ainda desabilitado. Tentando clicar mesmo assim (fallback).")
 
                 try:
-                    continuar_btn.click(timeout=8000)
+                    continuar_btn.click()
                 except Exception as e:
                     print(f"⚠️ Falha ao clicar 'Continuar': {e}. Indo para o modo depuração.")
                     new_page.wait_for_timeout(30 * 60 * 1000)
                     return
 
+                # ✅ contexto por card/rodada
                 ctx = PublicationContext(sku=sku, tile_title=title, selected_count=selected)
 
+                # ✅ processa 1..N popups "Publicação" (e fecha a lista de SKUs no fim)
                 handle_publicacao_loop(new_page, sku_dialog, hooks, ctx, timeout_minutos_usuario=30)
 
                 print("🔁 Finalizei publicação(ões) e fechei a lista de SKUs. Indo para o próximo azuleijo...")
-                processed_this_page += 1
-                new_page.wait_for_timeout(200)
+                new_page.wait_for_timeout(250)
 
             # terminou a página atual -> tenta ir para próxima
-            try:
-                new_page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
-            except Exception:
-                pass
-            new_page.wait_for_timeout(250)
-
             paginator = new_page.locator("div.p-paginator").first
             if paginator.count() == 0:
                 print("⚠️ Não achei paginação. Encerrando.")
                 break
 
-            try:
-                paginator.scroll_into_view_if_needed(timeout=4000)
-            except Exception:
-                pass
-            new_page.wait_for_timeout(150)
-
             next_btn = paginator.locator('button.p-paginator-next[aria-label="Próxima Página"]').first
-
-            if next_btn.count() == 0:
-                print("\n🏁 Cheguei ao fim (não há botão de próxima página).")
+            if next_btn.count() == 0 or not next_btn.is_enabled():
+                print("\n🏁 Cheguei ao fim (não há próxima página habilitada).")
                 break
 
-            try:
-                if not next_btn.is_enabled():
-                    print("\n🏁 Cheguei ao fim (não há próxima página habilitada).")
-                    break
-            except Exception:
-                pass
-
-            cur_btn = paginator.locator('button[aria-current="page"]').first
-            try:
-                prev_page = int((cur_btn.inner_text() or "").strip())
-            except Exception:
-                prev_page = None
-
             print("\n➡️ Página varrida. Indo para a próxima página...")
-
-            try:
-                next_btn.scroll_into_view_if_needed(timeout=4000)
-            except Exception:
-                pass
-            new_page.wait_for_timeout(120)
-
-            next_btn.click(timeout=8000)
-
-            if prev_page is not None:
-                js_wait_page_change = """
-                    (prev) => {
-                        const el = document.querySelector('div.p-paginator button[aria-current="page"]');
-                        if (!el) return false;
-                        const n = parseInt((el.textContent || '').trim(), 10);
-                        return Number.isFinite(n) && n !== prev;
-                    }
-                """
-                try:
-                    new_page.wait_for_function(js_wait_page_change, arg=prev_page, timeout=12000)
-                except Exception:
-                    pass
-
+            next_btn.click()
             try:
                 new_page.wait_for_load_state("networkidle", timeout=15000)
             except Exception:
                 pass
-            new_page.wait_for_timeout(600)
+            new_page.wait_for_timeout(800)
 
         print("\n🟡 Browser ficará aberto por 30 minutos para depuração.")
         new_page.wait_for_timeout(30 * 60 * 1000)

@@ -7,6 +7,47 @@ class MyHooks(Hooks):
     def __init__(self):
         self.chatgpt = ChatGPTClient()
 
+    def _emit_beep(self, page):
+        # 🔔 ALERTA SONORO (terminal)
+        try:
+            print("\a", end="", flush=True)
+        except Exception:
+            pass
+
+        # 🔔 ALERTA SONORO (browser) — útil quando o terminal está no background
+        try:
+            page.evaluate(
+                """
+                () => {
+                    try {
+                        const AudioContext = window.AudioContext || window.webkitAudioContext;
+                        if (!AudioContext) return;
+
+                        const ctx = new AudioContext();
+                        const osc = ctx.createOscillator();
+                        const gain = ctx.createGain();
+
+                        osc.type = 'sine';
+                        osc.frequency.value = 880; // Hz
+
+                        gain.gain.value = 0.05; // volume baixo
+
+                        osc.connect(gain);
+                        gain.connect(ctx.destination);
+
+                        osc.start();
+
+                        setTimeout(() => {
+                            try { osc.stop(); } catch (e) {}
+                            try { ctx.close(); } catch (e) {}
+                        }, 140);
+                    } catch (e) {}
+                }
+                """
+            )
+        except Exception:
+            pass
+
     # =========================
     # Etapas gerais do fluxo
     # =========================
@@ -25,47 +66,12 @@ class MyHooks(Hooks):
     # =========================
     # Publicação (popup "Publicação")
     # =========================
-    def on_publicacao_open(self, page, dialog):
-        # compat: não faz nada agora
+    def on_publicacao_open(self, page, dialog, ctx: PublicationContext):
+        # Beep SEM depender do title/description estar hidratado.
+        self._emit_beep(page)
         return
 
     def on_publicacao_opened(self, page, dialog, ctx: PublicationContext):
-        # 🔔 ALERTA SONORO (terminal)
-        try:
-            print("\a", end="", flush=True)
-        except Exception:
-            pass
-
-        # 🔔 ALERTA SONORO (browser)
-        try:
-            page.evaluate(
-                """
-                () => {
-                    try {
-                        const AudioContext = window.AudioContext || window.webkitAudioContext;
-                        const ctx = new AudioContext();
-                        const osc = ctx.createOscillator();
-                        const gain = ctx.createGain();
-
-                        osc.type = 'sine';
-                        osc.frequency.value = 880;
-                        gain.gain.value = 0.06;
-
-                        osc.connect(gain);
-                        gain.connect(ctx.destination);
-
-                        osc.start();
-                        setTimeout(() => {
-                            osc.stop();
-                            ctx.close();
-                        }, 140);
-                    } catch (e) {}
-                }
-                """
-            )
-        except Exception:
-            pass
-
         # pega title/description atuais do popup
         title, desc = extract_title_desc(dialog)
 

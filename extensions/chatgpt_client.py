@@ -7,31 +7,34 @@ import urllib.error
 
 
 PROMPT_REWRITE_DESCRIPTION = """
-Reescreva APENAS a DESCRIÇÃO do produto. Nunca altere o título. Retorne somente a descrição final, sem comentários ou colocar novamente o título.
-Corrija ortografia, padronize o texto e melhore SEO, sem inventar informações, compatibilidades ou especificações.
-Use linguagem profissional para Mercado Livre Brasil. Liste anos e modelos sempre um por linha.
+Tarefa: reescreva APENAS a descrição do produto.
+Nunca altere o título.
+Retorne somente o texto final da descrição.
+Regras:
+- Não invente informações ou compatibilidades.
+- Não use emojis.
+- Linguagem profissional para Mercado Livre Brasil.
+- Liste anos e modelos sempre um por linha.
+- Não use “até” quando os anos estiverem listados individualmente.
+- Ao citar o modelo do veículo no texto, não inclua o ano.
+Estrutura obrigatória (use exatamente estes textos e ordem):
 
-Estrutura obrigatória:
-Início do texto (exatamente assim):
 NÓS DA LFL COMERCIO OFERECEMOS TODAS AS PEÇAS PARA SEU #MODELO DO VEÍCULO#. CONFIANÇA E SEGURANÇA.
 
-Depois, nesta ordem:
 CARACTERÍSTICAS:
+
 ESPECIFICAÇÕES TÉCNICAS:
+
 (se existir) KIT COMPOSTO DE: ou OPÇÕES DISPONÍVEIS:
+
 COMPATÍVEL COM OS MODELOS:
+
 IMPORTANTE:
 Não nos responsabilizamos por instalação mal realizada.
 A instalação deve ser feita por um profissional especializado.
 
-Final do texto (exatamente assim):
 ENTRE EM CONTATO SE DESEJA ALGUMA OUTRA PEÇA PARA SEU #MODELO DO VEÍCULO#.
 LFL COMERCIO: CONFIANÇA E SEGURANÇA.
-
-Regras finais:
-Não use emojis.
-Não crie dados.
-Não use “até” quando os anos estiverem listados individualmente.
 """.strip()
 
 
@@ -72,9 +75,9 @@ class ChatGPTClient:
             "input": user_input,
         }
 
-        print("\n================ OPENAI REQUEST ================")
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        print("================================================\n")
+        #print("\n================ OPENAI REQUEST ================")
+        #print(json.dumps(payload, ensure_ascii=False, indent=2))
+        #print("================================================\n")
 
         url = f"{self.base_url}/responses"
         req = urllib.request.Request(
@@ -101,9 +104,9 @@ class ChatGPTClient:
 
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
-                print("\n================ OPENAI RESPONSE (HTTP ERROR) ================")
-                print(body)
-                print("=============================================================\n")
+                #print("\n================ OPENAI RESPONSE (HTTP ERROR) ================")
+                #print(body)
+                #print("=============================================================\n")
 
                 if e.code == 429:
                     wait = 2 ** (attempt + 1)
@@ -128,9 +131,9 @@ class ChatGPTClient:
         if raw is None:
             raise RuntimeError(f"Falha após retries: {last_error}")
 
-        print("\n================ OPENAI RESPONSE ================")
-        print(raw)
-        print("================================================\n")
+        #print("\n================ OPENAI RESPONSE ================")
+        #print(raw)
+        #print("================================================\n")
 
         data = json.loads(raw)
         out_text = self._extract_output_text(data)
@@ -138,8 +141,8 @@ class ChatGPTClient:
         if not out_text:
             raise RuntimeError("Resposta vazia da OpenAI")
 
-        print("\n================ DESCRIPTION FINAL ================")
-        print(out_text)
-        print("==================================================\n")
+        #print("\n================ DESCRIPTION FINAL ================")
+        #print(out_text)
+        #print("==================================================\n")
 
         return out_text

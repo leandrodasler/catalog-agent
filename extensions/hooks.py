@@ -14,6 +14,10 @@ class Hooks:
     def after_login(self) -> None:
         pass
 
+    def on_publicacao_open(self, page, pub_dialog, ctx: PublicationContext) -> None:
+        """Chamado assim que o popup de publicação for detectado (antes de esperar hidratação)."""
+        pass
+
     def on_publicacao_opened(self, page, pub_dialog, ctx: PublicationContext) -> None:
         pass
 
