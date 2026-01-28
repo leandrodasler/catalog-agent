@@ -1,4 +1,4 @@
-from extensions.chatgpt_client import ChatGPTClient
+code --versionfrom extensions.chatgpt_client import ChatGPTClient
 from extensions.publication_logic import extract_title_desc
 from extensions.hooks import Hooks, PublicationContext
 
