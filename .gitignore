@@ -1,12 +1,12 @@
+
+# Playwright / Chromium profile
+.pw-profile/
+
+# Python
 __pycache__/
 *.pyc
+*.pyo
 .env
-.env.*
-.venv/
-venv/
-node_modules/
-playwright/.cache/
-.DS_Store
 
-# Playwright browser profile/cache
-.pw-profile/
+# OS
+.DS_Store
